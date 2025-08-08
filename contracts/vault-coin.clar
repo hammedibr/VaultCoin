@@ -102,3 +102,104 @@
     (ok true)
   )
 )
+
+(define-public (set-mock-time (time uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get protocol-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (> time u0) ERR-INVALID-AMOUNT)
+    (ok (var-set current-time time))
+  )
+)
+
+;; UTILITY FUNCTIONS
+
+(define-private (calculate-collateral-value
+    (collateral-amount uint)
+    (btc-price uint)
+  )
+  (* collateral-amount btc-price)
+)
+
+(define-private (calculate-minimum-collateral
+    (debt-amount uint)
+    (btc-price uint)
+  )
+  (/ (* debt-amount COLLATERAL-RATIO) (/ btc-price u100))
+)
+
+(define-private (is-position-healthy
+    (user principal)
+    (btc-price uint)
+  )
+  (let (
+      (position (unwrap! (map-get? positions user) false))
+      (debt (get debt position))
+      (collateral (get collateral position))
+      (collateral-value-usd (calculate-collateral-value collateral btc-price))
+      (minimum-collateral-value (/ (* debt COLLATERAL-RATIO) u100))
+    )
+    (>= collateral-value-usd minimum-collateral-value)
+  )
+)
+
+(define-private (compute-accrued-interest
+    (principal-debt uint)
+    (blocks-elapsed uint)
+  )
+  (/ (* principal-debt (* blocks-elapsed INTEREST_RATE_PER_BLOCK))
+    INTEREST_RATE_DENOMINATOR
+  )
+)
+
+;; INTEREST ACCRUAL SYSTEM
+
+(define-private (process-global-interest-accrual)
+  (let (
+      (current-block stacks-block-height)
+      (last-accrual (var-get last-accrual-block))
+      (blocks-elapsed (- current-block last-accrual))
+      (system-debt (var-get total-debt))
+      (accrued-interest (compute-accrued-interest system-debt blocks-elapsed))
+    )
+    (begin
+      (if (> blocks-elapsed u0)
+        (begin
+          (var-set stability-fee (+ (var-get stability-fee) accrued-interest))
+          (var-set total-debt (+ system-debt accrued-interest))
+          (var-set last-accrual-block current-block)
+        )
+        false
+      )
+      true
+    )
+  )
+)
+
+(define-private (update-position-with-interest (user principal))
+  (let (
+      (position (unwrap! (map-get? positions user) {
+        debt: u0,
+        collateral: u0,
+        last-update-block: stacks-block-height,
+      }))
+      (current-debt (get debt position))
+      (collateral (get collateral position))
+      (last-update (get last-update-block position))
+      (blocks-elapsed (- stacks-block-height last-update))
+      (accrued-interest (compute-accrued-interest current-debt blocks-elapsed))
+      (updated-debt (+ current-debt accrued-interest))
+      (updated-position {
+        collateral: collateral,
+        debt: updated-debt,
+        last-update-block: stacks-block-height,
+      })
+    )
+    (begin
+      (if (> blocks-elapsed u0)
+        (map-set positions user updated-position)
+        false
+      )
+      updated-position
+    )
+  )
+)
