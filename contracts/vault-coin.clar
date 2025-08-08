@@ -414,3 +414,101 @@
     )
   )
 )
+
+(define-public (liquidate-vault (target-user principal))
+  (begin
+    (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+    (let (
+        (position (unwrap! (map-get? positions target-user) ERR-POSITION-NOT-FOUND))
+        (liquidator tx-sender)
+      )
+      (begin
+        (asserts! (not (is-eq target-user liquidator)) ERR-NOT-AUTHORIZED)
+
+        (let ((btc-price (try! (get-current-btc-price))))
+          (begin
+            (process-global-interest-accrual)
+
+            (let (
+                (updated-position (update-position-with-interest target-user))
+                (position-debt (get debt updated-position))
+                (position-collateral (get collateral updated-position))
+                (collateral-value (calculate-collateral-value position-collateral btc-price))
+                (liquidation-threshold-value (/ (* position-debt LIQUIDATION-THRESHOLD) u100))
+              )
+              (begin
+                (asserts! (< collateral-value liquidation-threshold-value)
+                  ERR-NOT-AUTHORIZED
+                )
+
+                (try! (ft-burn? vault-usd position-debt liquidator))
+
+                (let (
+                    (liquidation-bonus (/ (* position-collateral LIQUIDATION-PENALTY) u100))
+                    (liquidator-reward (- position-collateral liquidation-bonus))
+                  )
+                  (begin
+                    (var-set total-collateral
+                      (- (var-get total-collateral) position-collateral)
+                    )
+                    (var-set total-debt (- (var-get total-debt) position-debt))
+                    (map-delete positions target-user)
+                    (var-set stability-fee
+                      (+ (var-get stability-fee) liquidation-bonus)
+                    )
+                    (ok true)
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+)
+
+;; READ-ONLY QUERY FUNCTIONS
+
+(define-read-only (get-user-position (user principal))
+  (map-get? positions user)
+)
+
+(define-read-only (get-health-ratio (user principal))
+  (match (map-get? positions user)
+    position (match (var-get btc-price-in-usd)
+      price-data (let (
+          (price (get price price-data))
+          (position-collateral (get collateral position))
+          (position-debt (get debt position))
+        )
+        (if (is-eq position-debt u0)
+          none
+          (some (/ (* (calculate-collateral-value position-collateral price) u100)
+            position-debt
+          ))
+        )
+      )
+      none
+    )
+    none
+  )
+)
+
+(define-read-only (get-protocol-metrics)
+  {
+    total-debt: (var-get total-debt),
+    total-collateral: (var-get total-collateral),
+    accumulated-fees: (var-get stability-fee),
+    protocol-paused: (var-get protocol-paused),
+    btc-price-feed: (var-get btc-price-in-usd),
+  }
+)
+
+;; INITIALIZATION
+
+(define-private (initialize-protocol)
+  (var-set protocol-owner tx-sender)
+)
+
+(initialize-protocol)
