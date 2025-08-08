@@ -203,3 +203,118 @@
     )
   )
 )
+
+;; ORACLE PRICE FEEDS
+
+(define-read-only (get-current-btc-price)
+  (match (var-get btc-price-in-usd)
+    price-data (let (
+        (price (get price price-data))
+        (timestamp (get timestamp price-data))
+        (current-timestamp (var-get current-time))
+      )
+      (if (>= (- current-timestamp timestamp) PRICE_EXPIRY)
+        ERR-PRICE-EXPIRED
+        (if (<= price u0)
+          ERR-PRICE-EXPIRED
+          (ok price)
+        )
+      )
+    )
+    ERR-NO-PRICE-DATA
+  )
+)
+
+;; CORE PROTOCOL FUNCTIONS
+
+(define-public (open-vault
+    (btc-collateral uint)
+    (mint-amount uint)
+  )
+  (begin
+    (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+    (asserts! (>= btc-collateral u0) ERR-INVALID-AMOUNT)
+    (asserts! (>= mint-amount MINIMUM_LOAN_AMOUNT) ERR-MINIMUM-LOAN-REQUIRED)
+
+    (let (
+        (btc-price (try! (get-current-btc-price)))
+        (user tx-sender)
+        (existing-position (map-get? positions user))
+      )
+      (begin
+        (process-global-interest-accrual)
+
+        (let ((current-position (if (is-some existing-position)
+            (update-position-with-interest user)
+            {
+              collateral: u0,
+              debt: u0,
+              last-update-block: stacks-block-height,
+            }
+          )))
+          (let (
+              (existing-collateral (get collateral current-position))
+              (existing-debt (get debt current-position))
+              (new-total-collateral (+ existing-collateral btc-collateral))
+              (new-total-debt (+ existing-debt mint-amount))
+              (required-collateral (calculate-minimum-collateral new-total-debt btc-price))
+            )
+            (begin
+              (asserts!
+                (>= (calculate-collateral-value new-total-collateral btc-price)
+                  required-collateral
+                )
+                ERR-INSUFFICIENT-COLLATERAL
+              )
+
+              (map-set positions user {
+                collateral: new-total-collateral,
+                debt: new-total-debt,
+                last-update-block: stacks-block-height,
+              })
+
+              (var-set total-collateral
+                (+ (var-get total-collateral) btc-collateral)
+              )
+              (var-set total-debt (+ (var-get total-debt) mint-amount))
+
+              (ft-mint? vault-usd mint-amount user)
+            )
+          )
+        )
+      )
+    )
+  )
+)
+
+(define-public (deposit-collateral (btc-amount uint))
+  (let (
+      (user tx-sender)
+      (position (unwrap! (map-get? positions user) ERR-POSITION-NOT-FOUND))
+    )
+    (begin
+      (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+      (asserts! (> btc-amount u0) ERR-INVALID-AMOUNT)
+
+      (process-global-interest-accrual)
+
+      (let (
+          (updated-position (update-position-with-interest user))
+          (current-debt (get debt updated-position))
+          (current-collateral (get collateral updated-position))
+          (new-collateral-amount (+ current-collateral btc-amount))
+        )
+        (begin
+          (map-set positions user {
+            collateral: new-collateral-amount,
+            debt: current-debt,
+            last-update-block: stacks-block-height,
+          })
+
+          (var-set total-collateral (+ (var-get total-collateral) btc-amount))
+          (ok true)
+        )
+      )
+    )
+  )
+)
