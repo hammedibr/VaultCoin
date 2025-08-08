@@ -318,3 +318,99 @@
     )
   )
 )
+
+(define-public (repay-loan (repay-amount uint))
+  (let (
+      (user tx-sender)
+      (position (unwrap! (map-get? positions user) ERR-POSITION-NOT-FOUND))
+    )
+    (begin
+      (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+      (asserts! (> repay-amount u0) ERR-INVALID-AMOUNT)
+
+      (process-global-interest-accrual)
+
+      (let (
+          (updated-position (update-position-with-interest user))
+          (outstanding-debt (get debt updated-position))
+          (position-collateral (get collateral updated-position))
+          (actual-repay-amount (if (> repay-amount outstanding-debt)
+            outstanding-debt
+            repay-amount
+          ))
+          (remaining-debt (- outstanding-debt actual-repay-amount))
+        )
+        (begin
+          (asserts! (<= actual-repay-amount outstanding-debt)
+            ERR-INSUFFICIENT-DEBT
+          )
+
+          (try! (ft-burn? vault-usd actual-repay-amount user))
+
+          (if (is-eq remaining-debt u0)
+            (begin
+              (map-delete positions user)
+              (var-set total-collateral
+                (- (var-get total-collateral) position-collateral)
+              )
+            )
+            (map-set positions user {
+              collateral: position-collateral,
+              debt: remaining-debt,
+              last-update-block: stacks-block-height,
+            })
+          )
+
+          (var-set total-debt (- (var-get total-debt) actual-repay-amount))
+          (ok true)
+        )
+      )
+    )
+  )
+)
+
+(define-public (withdraw-collateral (btc-amount uint))
+  (begin
+    (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+    (asserts! (> btc-amount u0) ERR-INVALID-AMOUNT)
+
+    (let (
+        (btc-price (try! (get-current-btc-price)))
+        (user tx-sender)
+      )
+      (begin
+        (process-global-interest-accrual)
+
+        (let (
+            (updated-position (update-position-with-interest user))
+            (current-debt (get debt updated-position))
+            (current-collateral-amount (get collateral updated-position))
+            (remaining-collateral-amount (- current-collateral-amount btc-amount))
+            (required-collateral (calculate-minimum-collateral current-debt btc-price))
+          )
+          (begin
+            (asserts! (<= btc-amount current-collateral-amount)
+              ERR-INSUFFICIENT-COLLATERAL
+            )
+            (asserts!
+              (>=
+                (calculate-collateral-value remaining-collateral-amount btc-price)
+                required-collateral
+              )
+              ERR-UNDERCOLLATERALIZED
+            )
+
+            (map-set positions user {
+              collateral: remaining-collateral-amount,
+              debt: current-debt,
+              last-update-block: stacks-block-height,
+            })
+
+            (var-set total-collateral (- (var-get total-collateral) btc-amount))
+            (ok true)
+          )
+        )
+      )
+    )
+  )
+)
